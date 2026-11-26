@@ -1,0 +1,38 @@
+:root{--bg:#0f1115;--card:#181b22;--line:#262b36;--txt:#e7ebf3;--mut:#9aa4b8;--accent:#7aa2ff;--accent2:#3ddc97;--danger:#ff6b6b}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt);line-height:1.5}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 20px;border-bottom:1px solid var(--line);background:var(--card);position:sticky;top:0;z-index:5}
+.brand{font-weight:700;font-size:1.15rem;color:var(--txt)}
+.topbar nav{display:flex;gap:16px;font-size:.95rem}
+.container{max-width:920px;margin:0 auto;padding:24px 20px 60px}
+.foot{text-align:center;color:var(--mut);font-size:.85rem;padding:24px;border-top:1px solid var(--line)}
+.center{display:flex;justify-content:center;padding:60px 20px}
+.weeknav{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:22px}
+.weeknav h1{font-size:1.35rem;margin:0 18px 0 0;font-weight:650}
+.btn{display:inline-block;padding:8px 14px;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--txt);font-size:.9rem;cursor:pointer}
+.btn:hover{border-color:var(--accent);text-decoration:none}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#0b0e14;font-weight:600}
+.btn.primary:disabled{opacity:.5;cursor:not-allowed}
+.btn.danger{background:transparent;border-color:var(--danger);color:var(--danger)}
+.day{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:14px}
+.day h2{margin:0 0 10px;font-size:1.05rem;display:flex;justify-content:space-between;align-items:center}
+.day.today h2{color:var(--accent2)}
+.meal{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding:10px 0;border-top:1px solid var(--line)}
+.meal:first-of-type{border-top:none}
+.meal .m-name{font-weight:550}
+.meal .m-note{color:var(--mut);font-size:.85rem}
+.meal .m-price{color:var(--accent2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.cat{color:var(--mut);font-size:.78rem;text-transform:uppercase;letter-spacing:.04em;margin-top:2px}
+.empty{color:var(--mut);font-style:italic}
+.badge{display:inline-block;background:var(--line);color:var(--mut);border-radius:6px;padding:1px 7px;font-size:.72rem;margin-left:6px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:18px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+label{display:block;font-size:.82rem;color:var(--mut);margin-bottom:4px}
+input,select{width:100%;background:#0d1017;border:1px solid var(--line);border-radius:9px;color:var(--txt);padding:9px 11px;font-size:.95rem;font-family:inherit}
+input:focus,select:focus{outline:none;border-color:var(--accent)}
+.row-actions{display:flex;gap:10px;align-items:center;margin-top:14px;flex-wrap:wrap}
+.login{max-width:360px}
+.err{color:var(--danger);font-size:.9rem;margin:8px 0}
+@media(max-width:560px){.weeknav h1{width:100%;margin:0 0 6px}.meal{flex-direction:column;gap:2px}}

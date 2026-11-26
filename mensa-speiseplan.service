@@ -1,0 +1,16 @@
+[Unit]
+Description=Firmenmensa Wochen-Speiseplan
+Documentation=https://github.com/HatchetMan111/MensaSpeiseplan
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/mensa-speiseplan.env
+WorkingDirectory=/opt/mensa-speiseplan
+ExecStart=/opt/mensa-speiseplan/.venv/bin/gunicorn --bind 0.0.0.0:${MENSA_PORT} --workers 2 --timeout 60 app:app
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
