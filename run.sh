@@ -14,4 +14,13 @@ if [ ! -d ".venv" ]; then
   ./.venv/bin/pip install -q -r requirements.txt
 fi
 
+# Frontend bauen, falls noch nicht vorhanden (dist/)
+if [ ! -f "dist/index.html" ]; then
+  if command -v npm >/dev/null 2>&1; then
+    npm ci --no-audit --no-fund && npm run build
+  else
+    echo "WARN: npm nicht gefunden und dist/ fehlt -> Web-UI zeigt Hinweis." >&2
+  fi
+fi
+
 exec ./.venv/bin/python app.py
