@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, Config, Meal, WeekData } from "./api";
 
 const WEEKDAYS = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"];
@@ -14,11 +14,6 @@ function fmtPrice(v: number | null): string {
   return v.toFixed(2).replace(".", ",") + " €";
 }
 
-function fmtDay(iso: string): string {
-  const d = new Date(iso + "T00:00:00");
-  return d.toLocaleDateString("de-DE", { weekday: "long", day: "2-digit", month: "2-digit" });
-}
-
 type MealForm = { date: string; category: string; name: string; price: string; role: string; note: string };
 const EMPTY_FORM: MealForm = { date: "", category: "", name: "", price: "", role: "employee", note: "" };
 
@@ -26,10 +21,15 @@ export default function App() {
   const [cfg, setCfg] = useState<Config | null>(null);
   const [week, setWeek] = useState<WeekData | null>(null);
   const [error, setError] = useState<string>("");
+  const [notice, setNotice] = useState<string>("");
   const [mode, setMode] = useState<"public" | "admin">("public");
   const [pw, setPw] = useState("");
   const [form, setForm] = useState<MealForm>(EMPTY_FORM);
   const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState<Meal | null>(null);   // Gericht wird bearbeitet
+  const [xmlReplace, setXmlReplace] = useState(false);          // XML-Import: Tage ersetzen
+  const formRef = useRef<HTMLDivElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
 
   async function loadWeek(monday?: string) {
     try {
@@ -78,13 +78,89 @@ export default function App() {
     setMode("public");
   }
 
-  async function addMeal() {
+  // "Neu anlegen" an einem bestimmten Tag vorbereiten und zum Formular springen
+  function startAddFor(iso: string) {
+    setEditing(null);
+    setForm({ ...EMPTY_FORM, date: iso });
+    setError("");
+    setNotice("");
+    formRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    formRef.current?.querySelector("input")?.focus();
+  }
+
+  // Bestehendes Gericht ins Formular laden und zum Formular springen
+  function startEdit(m: Meal) {
+    setEditing(m);
+    setForm({
+      date: m.date,
+      category: m.category,
+      name: m.name,
+      price: m.price === null || m.price === undefined ? "" : String(m.price).replace(".", ","),
+      role: m.role,
+      note: m.note,
+    });
+    setError("");
+    setNotice("");
+    formRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function cancelEdit() {
+    setEditing(null);
+    setForm(EMPTY_FORM);
+  }
+
+  async function saveMeal() {
     if (!cfg || !week) return;
     setBusy(true);
     try {
-      await api.addMeal(cfg.csrf, { ...form, date: form.date || week.days[0] });
-      setForm(EMPTY_FORM);
+      const payload = { ...form, date: form.date || week.days[0] };
+      if (editing) {
+        await api.editMeal(cfg.csrf, editing.id, payload);
+        setNotice("Gericht aktualisiert.");
+        setEditing(null);
+        setForm(EMPTY_FORM);
+      } else {
+        await api.addMeal(cfg.csrf, payload);
+        setNotice("Gericht hinzugefügt.");
+        // Formular behalten (Datum), damit schnell hintereinander eingetragen werden kann
+        setForm({ ...form, name: "", note: "", price: "" });
+      }
       await loadWeek(week.monday);
+      setError("");
+    } catch (e) {
+      setError(String((e as Error).message));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyPrevWeek() {
+    if (!cfg || !week) return;
+    if (!confirm("Gerichte der Vorwoche in diese Woche kopieren?")) return;
+    setBusy(true);
+    try {
+      const r = await api.copyWeek(cfg.csrf, addDays(week.monday, -7), week.monday);
+      await loadWeek(week.monday);
+      setNotice(r.copied > 0 ? `${r.copied} Gerichte aus der Vorwoche übernommen.` : "Die Vorwoche hat keine Gerichte zum Kopieren.");
+      setError("");
+    } catch (e) {
+      setError(String((e as Error).message));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function importXml(ev: React.ChangeEvent<HTMLInputElement>) {
+    if (!cfg || !week) return;
+    const file = ev.target.files?.[0];
+    ev.target.value = ""; // Wiederauswahl derselben Datei erlauben
+    if (!file) return;
+    setBusy(true);
+    try {
+      const xml = await file.text();
+      const r = await api.importFeed(cfg.csrf, xml, xmlReplace);
+      await loadWeek(week.monday);
+      setNotice(`XML importiert: ${r.days} Tage, ${r.meals} Gerichte${r.replace ? " (bestehende Tage ersetzt)" : ""}.`);
       setError("");
     } catch (e) {
       setError(String((e as Error).message));
@@ -96,6 +172,7 @@ export default function App() {
   async function delMeal(id: number) {
     if (!cfg || !week) return;
     if (!confirm("Gericht löschen?")) return;
+    if (editing && editing.id === id) cancelEdit();
     await api.deleteMeal(cfg.csrf, id);
     await loadWeek(week.monday);
   }
@@ -130,6 +207,7 @@ export default function App() {
 
       <main className="container">
         {error && <p className="err">{error}</p>}
+        {notice && <p className="notice">{notice}</p>}
 
         <div className="weeknav">
           <h1>Woche vom {week.monday.split("-").reverse().join(".")}</h1>
@@ -137,52 +215,94 @@ export default function App() {
           <a className="btn" href="#" onClick={(e) => { e.preventDefault(); loadWeek(thisMonday); }}>Heute</a>
           <a className="btn" href="#" onClick={(e) => { e.preventDefault(); loadWeek(addDays(week.monday, 7)); }}>Woche ›</a>
           <a className="btn" href={`/feed.xml?week=${week.monday}`} target="_blank" rel="noreferrer">XML-Feed</a>
+          {isAdmin && (
+            <>
+              <a className="btn" href={`/feed.xml?week=${week.monday}`} download="speiseplan.xml">XML herunterladen</a>
+              <button className="btn" disabled={busy} onClick={copyPrevWeek}>Vorwoche kopieren</button>
+            </>
+          )}
         </div>
 
         {isAdmin && (
-          <div className="card">
-            <h2 style={{ marginTop: 0 }}>Gericht hinzufügen</h2>
-            <div className="grid">
-              <div>
-                <label>Datum</label>
-                <input type="date" value={form.date || week.days[0]}
-                  onChange={(e) => setForm({ ...form, date: e.target.value })} />
+          <>
+            <div className="card" ref={formRef}>
+              <h2 style={{ marginTop: 0 }}>{editing ? "Gericht bearbeiten" : "Gericht hinzufügen"}</h2>
+              {editing && (
+                <p className="edit-hint">Änderungen speichern oder <button className="linklike" onClick={cancelEdit}>abbrechen</button>.</p>
+              )}
+              <div className="grid">
+                <div>
+                  <label>Datum</label>
+                  <input type="date" value={form.date || week.days[0]}
+                    onChange={(e) => setForm({ ...form, date: e.target.value })} />
+                </div>
+                <div>
+                  <label>Kategorie</label>
+                  <input placeholder="z. B. Hauptgericht" value={form.category}
+                    onChange={(e) => setForm({ ...form, category: e.target.value })} />
+                </div>
+                <div>
+                  <label>Preis-Rolle</label>
+                  <select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
+                    <option value="employee">Mitarbeiter</option>
+                    <option value="student">Azubi/Student</option>
+                    <option value="other">Gast</option>
+                  </select>
+                </div>
+                <div>
+                  <label>Preis (€)</label>
+                  <input inputMode="decimal" placeholder="2,50" value={form.price}
+                    onChange={(e) => setForm({ ...form, price: e.target.value })} />
+                </div>
+                <div style={{ gridColumn: "1 / -1" }}>
+                  <label>Gericht</label>
+                  <input placeholder="Rührei mit Rahmspinat" value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    onKeyDown={(e) => { if (e.key === "Enter") saveMeal(); }} />
+                </div>
+                <div style={{ gridColumn: "1 / -1" }}>
+                  <label>Hinweis (optional)</label>
+                  <input placeholder="vegetarisch, mit Fisch …" value={form.note}
+                    onChange={(e) => setForm({ ...form, note: e.target.value })} />
+                </div>
               </div>
-              <div>
-                <label>Kategorie</label>
-                <input placeholder="z. B. Hauptgericht" value={form.category}
-                  onChange={(e) => setForm({ ...form, category: e.target.value })} />
-              </div>
-              <div>
-                <label>Preis-Rolle</label>
-                <select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
-                  <option value="employee">Mitarbeiter</option>
-                  <option value="student">Azubi/Student</option>
-                  <option value="other">Gast</option>
-                </select>
-              </div>
-              <div>
-                <label>Preis (€)</label>
-                <input inputMode="decimal" placeholder="2,50" value={form.price}
-                  onChange={(e) => setForm({ ...form, price: e.target.value })} />
-              </div>
-              <div style={{ gridColumn: "1 / -1" }}>
-                <label>Gericht</label>
-                <input placeholder="Rührei mit Rahmspinat" value={form.name}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })} />
-              </div>
-              <div style={{ gridColumn: "1 / -1" }}>
-                <label>Hinweis (optional)</label>
-                <input placeholder="vegetarisch, mit Fisch …" value={form.note}
-                  onChange={(e) => setForm({ ...form, note: e.target.value })} />
+              <div className="row-actions">
+                {editing ? (
+                  <>
+                    <button className="btn primary" disabled={busy || !form.name.trim()} onClick={saveMeal}>
+                      Änderungen speichern
+                    </button>
+                    <button className="btn" disabled={busy} onClick={cancelEdit}>Abbrechen</button>
+                  </>
+                ) : (
+                  <button className="btn primary" disabled={busy || !form.name.trim()} onClick={saveMeal}>
+                    Hinzufügen
+                  </button>
+                )}
               </div>
             </div>
-            <div className="row-actions">
-              <button className="btn primary" disabled={busy || !form.name.trim()} onClick={addMeal}>
-                Hinzufügen
-              </button>
+
+            <div className="card xmlcard">
+              <h2 style={{ marginTop: 0 }}>XML-Feed</h2>
+              <p className="xml-hint">
+                Diese Woche als OpenMensa-XML herunterladen, extern bearbeiten (Excel, Texteditor,
+                andere Tools) und wieder hochladen. Der Feed <code>/feed.xml</code> entsteht immer
+                automatisch aus den eingetragenen Gerichten.
+              </p>
+              <div className="row-actions">
+                <button className="btn" disabled={busy} onClick={() => fileRef.current?.click()}>
+                  XML importieren …
+                </button>
+                <input ref={fileRef} type="file" accept=".xml,text/xml,application/xml" style={{ display: "none" }}
+                  onChange={importXml} />
+                <label className="check">
+                  <input type="checkbox" checked={xmlReplace}
+                    onChange={(e) => setXmlReplace(e.target.checked)} />
+                  importierte Tage vorher leeren (ersetzt bestehende Einträge dieser Tage)
+                </label>
+              </div>
             </div>
-          </div>
+          </>
         )}
 
         {mode === "admin" && !cfg.logged_in && (
@@ -203,7 +323,12 @@ export default function App() {
             <section key={iso} className={"day" + (iso === week.today ? " today" : "")}>
               <h2>
                 <span>{WEEKDAYS[i]}, {iso.split("-").reverse().join(".")}</span>
-                {iso === week.today && <span className="badge">heute</span>}
+                <span className="day-head">
+                  {iso === week.today && <span className="badge">heute</span>}
+                  {isAdmin && (
+                    <button className="btn small" onClick={() => startAddFor(iso)}>+ Gericht</button>
+                  )}
+                </span>
               </h2>
               {meals.length === 0 && <div className="empty">Kein Essen eingetragen.</div>}
               {meals.map((m: Meal) => (
@@ -213,10 +338,13 @@ export default function App() {
                     <div className="m-name">{m.name}</div>
                     {m.note && <div className="m-note">{m.note}</div>}
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                     <span className="m-price">{fmtPrice(m.price)}</span>
                     {isAdmin && (
-                      <button className="btn danger" onClick={() => delMeal(m.id)}>Löschen</button>
+                      <>
+                        <button className="btn small" onClick={() => startEdit(m)}>Bearbeiten</button>
+                        <button className="btn danger" onClick={() => delMeal(m.id)}>Löschen</button>
+                      </>
                     )}
                   </div>
                 </div>

@@ -161,35 +161,162 @@ def api_meals():
     return jsonify(week_payload(monday))
 
 
-@app.post("/api/meal")
-@login_required
-def api_add_meal():
-    check_csrf()
-    data = request.get_json(silent=True) or {}
+def _parse_meal_payload(data):
+    """Gemeinsame Validierung fuer Anlegen/Bearbeiten. Liefert (werte, fehler)."""
     d = parse_date(data.get("date"))
     name = (data.get("name") or "").strip()
     if not d or not name:
-        return jsonify(error="Datum und Gericht sind Pflicht."), 400
+        return None, "Datum und Gericht sind Pflicht."
     price = data.get("price")
     try:
         price = float(str(price).replace(",", ".")) if price not in (None, "") else None
     except (TypeError, ValueError):
         price = None
+    return (
+        d.isoformat(),
+        (data.get("category") or "").strip(),
+        name,
+        (data.get("note") or "").strip(),
+        price,
+        (data.get("role") or "employee").strip() or "employee",
+    ), None
+
+
+@app.post("/api/meal")
+@login_required
+def api_add_meal():
+    check_csrf()
+    values, err = _parse_meal_payload(request.get_json(silent=True) or {})
+    if err:
+        return jsonify(error=err), 400
     db = get_db()
     cur = db.execute(
         "INSERT INTO meals (date, category, name, note, price, role) "
         "VALUES (?, ?, ?, ?, ?, ?)",
-        (
-            d.isoformat(),
-            (data.get("category") or "").strip(),
-            name,
-            (data.get("note") or "").strip(),
-            price,
-            (data.get("role") or "employee").strip() or "employee",
-        ),
+        values,
     )
     db.commit()
     return jsonify(ok=True, id=cur.lastrowid), 201
+
+
+@app.post("/api/meal/<int:meal_id>/edit")
+@login_required
+def api_edit_meal(meal_id):
+    """Bestehendes Gericht aendern (inkl. Verschieben auf anderen Tag)."""
+    check_csrf()
+    values, err = _parse_meal_payload(request.get_json(silent=True) or {})
+    if err:
+        return jsonify(error=err), 400
+    db = get_db()
+    cur = db.execute(
+        "UPDATE meals SET date = ?, category = ?, name = ?, note = ?, price = ?, role = ? "
+        "WHERE id = ?",
+        values + (meal_id,),
+    )
+    db.commit()
+    if cur.rowcount == 0:
+        return jsonify(error="Gericht nicht gefunden."), 404
+    return jsonify(ok=True)
+
+
+@app.post("/api/week/copy")
+@login_required
+def api_copy_week():
+    """Gerichte einer Woche in eine andere kopieren (Tage + Versatz)."""
+    check_csrf()
+    data = request.get_json(silent=True) or {}
+    src = parse_date(data.get("from"))
+    dst = parse_date(data.get("to"))
+    if not src or not dst:
+        return jsonify(error="Quelle ('from') und Ziel ('to') als ISO-Datum sind Pflicht."), 400
+    delta = (dst - src).days
+    db = get_db()
+    rows = db.execute(
+        "SELECT date, category, name, note, price, role FROM meals "
+        "WHERE date >= ? AND date <= ? ORDER BY date, id",
+        (src.isoformat(), (src + timedelta(days=6)).isoformat()),
+    ).fetchall()
+    for r in rows:
+        new_date = date.fromisoformat(r["date"]) + timedelta(days=delta)
+        db.execute(
+            "INSERT INTO meals (date, category, name, note, price, role) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (new_date.isoformat(), r["category"], r["name"], r["note"], r["price"], r["role"]),
+        )
+    db.commit()
+    return jsonify(ok=True, copied=len(rows))
+
+
+@app.post("/api/feed/import")
+@login_required
+def api_feed_import():
+    """OpenMensa-XML (Feed v2) importieren und als Gerichte speichern.
+
+    replace=1: fuer jeden importierten Tag werden bestehende Eintraege
+    dieses Tages vorher geloescht (Tage, die nicht im XML stehen, bleiben).
+    """
+    check_csrf()
+    xml_text = request.get_data(as_text=True)
+    if not xml_text or len(xml_text) > 1_000_000:
+        return jsonify(error="XML fehlt oder ist zu gross (max. 1 MB)."), 400
+    try:
+        import xml.etree.ElementTree as ET
+
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as e:
+        return jsonify(error=f"Ungueltiges XML: {e}"), 400
+
+    def local(tag: str) -> str:
+        # Namespace-tolerant: matcht sowohl <day> als auch <openmensa:day>.
+        return tag.rsplit("}", 1)[-1]
+
+    meals_in = []
+    for day in (el for el in root.iter() if local(el.tag) == "day"):
+        d = parse_date(day.get("date") or "")
+        if not d:
+            continue
+        for cat in (el for el in day.iter() if local(el.tag) == "category"):
+            category = (cat.get("name") or "Allgemein").strip() or "Allgemein"
+            for meal in (el for el in cat.iter() if local(el.tag) == "meal"):
+                name = ""
+                note = ""
+                price = None
+                role = "employee"
+                for el in meal.iter():
+                    t = local(el.tag)
+                    if t == "name" and el.text and el.text.strip():
+                        if not name:
+                            name = el.text.strip()
+                    elif t == "note" and el.text and el.text.strip():
+                        note = el.text.strip() if not note else f"{note}; {el.text.strip()}"
+                    elif t == "price" and el.text:
+                        try:
+                            price = float(el.text.strip().replace(",", "."))
+                            role = (el.get("role") or "employee").strip() or "employee"
+                        except ValueError:
+                            pass
+                if name:
+                    meals_in.append((d, category, name, note, price, role))
+
+    if not meals_in:
+        return jsonify(error="Keine Gerichte im XML gefunden (<day date=...><category><meal><name>)."), 400
+
+    db = get_db()
+    replace = (request.args.get("replace") or "0") == "1"
+    if replace:
+        days = sorted({d.isoformat() for d, *_ in meals_in})
+        db.executemany("DELETE FROM meals WHERE date = ?", [(day,) for day in days])
+    inserted = 0
+    for d, category, name, note, price, role in meals_in:
+        db.execute(
+            "INSERT INTO meals (date, category, name, note, price, role) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (d.isoformat(), category, name, note, price, role),
+        )
+        inserted += 1
+    db.commit()
+    n_days = len({d.isoformat() for d, *_ in meals_in})
+    return jsonify(ok=True, days=n_days, meals=inserted, replace=replace)
 
 
 @app.post("/api/meal/<int:meal_id>/delete")

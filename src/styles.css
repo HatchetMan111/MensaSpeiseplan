@@ -35,4 +35,12 @@ input:focus,select:focus{outline:none;border-color:var(--accent)}
 .row-actions{display:flex;gap:10px;align-items:center;margin-top:14px;flex-wrap:wrap}
 .login{max-width:360px}
 .err{color:var(--danger);font-size:.9rem;margin:8px 0}
+.notice{color:var(--accent2);font-size:.9rem;margin:8px 0}
+.btn.small{padding:4px 10px;font-size:.82rem}
+.day-head{display:inline-flex;align-items:center;gap:8px}
+.edit-hint,.xml-hint{color:var(--mut);font-size:.88rem;margin:0 0 10px}
+.xmlcard h2{margin-bottom:6px}
+.check{display:flex;align-items:center;gap:8px;font-size:.85rem;color:var(--mut);cursor:pointer}
+.check input{width:auto}
+.linklike{background:none;border:none;color:var(--accent);cursor:pointer;padding:0;font-size:inherit;text-decoration:underline;font-family:inherit}
 @media(max-width:560px){.weeknav h1{width:100%;margin:0 0 6px}.meal{flex-direction:column;gap:2px}}
