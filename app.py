@@ -264,6 +264,11 @@ def spa(path=""):
     return send_from_directory(DIST_DIR, "index.html")
 
 
+# Schema beim Import anlegen: der systemd-Service startet gunicorn (app:app),
+# __main__ läuft dort nie – ohne init_db() fehlt die Tabelle "meals" und
+# /api/meals antwortet mit HTTP 500. CREATE TABLE IF NOT EXISTS ist idempotent,
+# gefahrlos bei jedem Worker-Start.
+init_db()
+
 if __name__ == "__main__":
-    init_db()
     app.run(host="0.0.0.0", port=int(os.environ.get("MENSA_PORT", "8770")))

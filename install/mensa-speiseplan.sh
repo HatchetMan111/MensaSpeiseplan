@@ -381,6 +381,14 @@ if ! timeout 900 ./.venv/bin/pip install --no-cache-dir -r requirements.txt guni
 fi
 log "Python-Abhängigkeiten installiert."
 
+log "=== Datenbank initialisieren ==="
+# gunicorn importiert app:app; das Schema muss existieren, sonst antwortet
+# /api/meals mit 500. app.py legt es mittlerweile beim Import an – hier
+# zusätzlich explizit, damit Fehler VOR dem Service-Start sichtbar sind.
+./.venv/bin/python -c "from app import init_db; init_db()" || { err "DB-Init fehlgeschlagen."; exit 1; }
+[ -f "$APP_DIR/mensa.db" ] || { err "mensa.db wurde nicht angelegt."; exit 1; }
+log "mensa.db angelegt (Schema OK)."
+
 log "=== Frontend bauen (Vite) ==="
 if ! timeout 1200 npm ci --no-audit --no-fund >>"$APT_LOG" 2>&1; then
   warn_inner "npm ci im ersten Versuch fehlgeschlagen – wiederhole mit npm install:"

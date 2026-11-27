@@ -136,6 +136,7 @@ grep -q INNER_OK "$INNER_OK";                                    check "Inner-Sk
 grep -q "systemctl enable" "$WORK/inner.sh";                     check "systemd enable im Inner" $?
 grep -q "npm run build" "$WORK/inner.sh";                        check "npm run build im Inner" $?
 grep -q "gunicorn" "$WORK/inner.sh";                             check "gunicorn im Inner" $?
+grep -q "init_db" "$WORK/inner.sh";                              check "DB-Init im Inner" $?
 grep -q "mensa-admin-pass.txt" "$WORK/inner.sh" || grep -q "mensa-admin-pass.txt" "$LOG"; check "Passwort-Persistenz im Setup" $?
 echo "$OUT" | grep -q "http://192.168.1.50:8770";                check "Summary zeigt Web-UI-URL" $?
 echo "$OUT" | grep -q "Passwort";                                check "Summary zeigt Passwort" $?
