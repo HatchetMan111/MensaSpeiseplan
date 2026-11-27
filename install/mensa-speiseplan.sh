@@ -1,209 +1,586 @@
-#!/usr/bin/env bash
-# ---------------------------------------------------------------------------
-# Firmenmensa - Wochen-Speiseplan (React/Vite + Flask) fuer Proxmox VE
-# Community-Scripts-konformer Einzeiler-Installer.
+#!/bin/bash
+# =============================================================================
+# Firmenmensa – Wochen-Speiseplan · Proxmox LXC Installer (Community-Scripts-Stil)
 #
+# Repo:        https://github.com/HatchetMan111/MensaSpeiseplan
+# App:         Schlanker Wochen-Speiseplan (React/Vite-Frontend + Flask-JSON-API
+#              + SQLite) für eine Kantine/Firmenmensa, inkl. OpenMensa-Feed.
+# Stack:       Python-venv + Gunicorn + Node (einmaliger Asset-Build), systemd
+# Web-UI:      http://<CT-IP>:8770
+#
+# Einzeiler:
 #   bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/MensaSpeiseplan/main/install/mensa-speiseplan.sh)"
 #
-# Variablen (optional per Umgebungsvariable ueberschreiben):
-#   CTID=110        Container-ID (Standard: naechste freie)
-#   MENSA_PORT=8770 Web-UI-Port im Container
-#   MENSA_NAME      Name der Kantine
-#   MENSA_ADMIN_PASSWORD  Admin-Passwort (Standard: admin - BITTE AENDERN)
-#   FORCE=1         Vorhandenen Container gleichen Namens zerstoeren + neu
-# ---------------------------------------------------------------------------
-set -euo pipefail
+# Modi:
+#   (keine)        Neu-Installation (nächste freie CT-ID)
+#   --update       App-Code + Assets aktualisieren, Service neu starten
+#   --uninstall    Container entfernen
+#   --status       Service-/HTTP-Status des bestehenden Containers
+#   --id <N>       Explizite CT-ID (für --update/--uninstall/--status)
+#   --ram <MB>     RAM in MB (Standard 2048)
+#   --disk <GB>    Disk in GB (Standard 8)
+#   --cores <N>    vCPU (Standard 2)
+#   --hostname X   CT-Hostname (Standard: mensa-speiseplan)
+#   --port <N>     Web-Port im CT (Standard 8770)
+#   --name X       Name der Kantine (Standard: Firmenmensa)
+#   --city X       Ort der Kantine (Standard: leer)
+#   --admin-pass X Admin-Passwort (Standard: generiert, wird ausgegeben)
+#   --reset-pass   Setzt das Admin-Passwort auch bei bestehender Installation
+#   --bridge X     Linux-Bridge (Standard: vmbr0)
+#   --storage X    Storage für das Rootfs (Standard: local-lvm)
+#   --yes          Keine Rückfrage (für Automatisierung)
+#
+# set -Eeuo pipefail + ERR-Trap: vollständige Fehlerkette (Stacktrace, Logs,
+# Exit-Codes). Bei Fehler wird ein `bash -x`-Log angeboten.
+# =============================================================================
 
+set -Eeuo pipefail
+
+# ---------- Variablen (oben, Community-Scripts-Konform) ----------------------
 APP_NAME="mensa-speiseplan"
+APP_TITLE="Firmenmensa"
+# App-Metadaten (Doku oben; identische Werte im In-Container-Script gesetzt)
+# shellcheck disable=SC2034
 APP_DIR="/opt/mensa-speiseplan"
-REPO_URL="https://github.com/HatchetMan111/MensaSpeiseplan.git"
-REPO_BRANCH="main"
-MENSA_PORT="${MENSA_PORT:-8770}"
-MENSA_NAME="${MENSA_NAME:-Firmenmensa}"
-MENSA_CITY="${MENSA_CITY:-}"
-MENSA_ADMIN_PASSWORD="${MENSA_ADMIN_PASSWORD:-admin}"
-# Ressourcen (Default: 2 vCPU / 2 GB RAM / 8 GB Disk)
-CT_CORES="${CT_CORES:-2}"
-CT_MEMORY="${CT_MEMORY:-2048}"
-CT_DISK="${CT_DISK:-8}"
-CTID="${CTID:-}"
-FORCE="${FORCE:-0}"
-TEMPLATE="debian-12-standard"
+APP_REPO="https://github.com/HatchetMan111/MensaSpeiseplan.git"
+APP_BRANCH="main"
+APP_PORT="${MENSA_PORT:-8770}"
 
-# --- Farben / Logging ------------------------------------------------------
-C_RESET=$'\033[0m'; C_RED=$'\033[31m'; C_GREEN=$'\033[32m'
-C_YELLOW=$'\033[33m'; C_BLUE=$'\033[34m'; C_BOLD=$'\033[1m'
-msg_info()  { printf '%s==>%s %s\n' "$C_BLUE"   "$C_RESET" "$*"; }
-msg_ok()    { printf '%s OK %s %s\n' "$C_GREEN"  "$C_RESET" "$*"; }
-msg_warn()  { printf '%sWARN%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; }
-msg_error() { printf '%sERR %s %s\n' "$C_RED"    "$C_RESET" "$*" >&2; }
+CTID=""
+CT_HOSTNAME="mensa-speiseplan"
+CT_RAM=2048
+CT_DISK=8
+CT_CORES=2
+CT_BRIDGE="vmbr0"
+CT_STORAGE="local-lvm"
+CT_TEMPLATE=""
+CT_UNPRIVILEGED=1
+CT_ONBOOT=1
+ASSUME_YES=0
+RESET_PASS=0
+MODE="install"
+# Roh-URL des Installers (für Reinstall-Hinweise in der Fehlerkette)
+ONE_LINER="https://raw.githubusercontent.com/HatchetMan111/MensaSpeiseplan/main/install/mensa-speiseplan.sh"
 
-# --- Fehlerbehandlung: komplette Kette ausgeben ----------------------------
+# App-Defaults (Konsistenz mit Inner-Script)
+MENSA_NAME="Firmenmensa"
+MENSA_CITY=""
+ADMIN_PASS=""
+
+# Farben / Helper
+RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'
+BLUE=$'\033[0;34m'; BOLD=$'\033[1m'; NC=$'\033[0m'
+info()  { echo -e "${BLUE}ℹ${NC} $*"; }
+ok()    { echo -e "${GREEN}✔${NC} $*"; }
+warn()  { echo -e "${YELLOW}⚠${NC} $*"; }
+err()   { echo -e "${RED}✗${NC} $*" >&2; }
+header(){ echo -e "\n${BOLD}=== $* ===${NC}"; }
+die()   { err "$*"; exit 1; }
+
+# Fehlerkette: vollständiger Kontext + bash -x-Angebot
 on_error() {
-  local rc=$?
-  msg_error "Installation fehlgeschlagen (Exit-Code $rc)."
-  printf '%s--- Kontext ---%s\n' "$C_BOLD" "$C_RESET" >&2
-  printf 'CTID=%s APP_DIR=%s PORT=%s\n' "${CTID:-<leer>}" "$APP_DIR" "$MENSA_PORT" >&2
-  if [[ -n "${CTID:-}" ]] && pct status "$CTID" >/dev/null 2>&1; then
-    printf '%s--- journalctl (letzte 40 Zeilen) ---%s\n' "$C_BOLD" "$C_RESET" >&2
-    pct exec "$CTID" -- journalctl -u "$APP_NAME" -n 40 --no-pager >&2 || true
+  local ec=$1 line=$2
+  echo -e "\n${RED}${BOLD}████████  INSTALLATION FEHLGESCHLAGEN  ████████${NC}" >&2
+  err "Exit-Code : $ec"
+  err "Befehl/Zeile: Zeile $line"
+  err "Modus      : $MODE"
+  [ -n "${CTID:-}" ] && err "CT-ID      : $CTID"
+  echo -e "\n${YELLOW}--- Letzte 40 Zeilen Setup-Log (falls vorhanden) ---${NC}" >&2
+  if [ -n "${SETUP_LOG:-}" ] && [ -f "${SETUP_LOG}" ]; then
+    tail -n 40 "${SETUP_LOG}" >&2 || true
+  else
+    echo "(kein Setup-Log vorhanden)" >&2
   fi
-  printf '%s--- Tipp ---%s\n' "$C_BOLD" "$C_RESET" >&2
-  printf 'Fuer ein vollstaendiges bash-x-Log erneut starten:\n' >&2
-  printf '  CTID=%s bash -x -c "$(wget -qLO - %s/install/%s.sh)"\n' \
-    "${CTID:-<id>}" "https://raw.githubusercontent.com/HatchetMan111/MensaSpeiseplan/main" "$APP_NAME" >&2
-  exit "$rc"
+  echo -e "\n${YELLOW}--- Diagnose-Hinweise ---${NC}" >&2
+  echo "• Vollständiges Log mit Zeilennummern erneut erzeugen:" >&2
+  echo "    bash -x \"\$0\" $* 2>&1 | tee /tmp/mensa-install-debug.log" >&2
+  echo "• Container-Status:  pct status ${CTID:-<id>} ; pct config ${CTID:-<id>}" >&2
+  echo "• In-Container-Logs: pct exec ${CTID:-<id>} -- journalctl -u ${APP_NAME} -n 80 --no-pager" >&2
+  echo "${RED}████████████████████████████████████████████${NC}" >&2
 }
-trap on_error ERR
+trap 'on_error $? $LINENO' ERR
 
-# --- Hilfsfunktionen -------------------------------------------------------
-need_cmd() { command -v "$1" >/dev/null 2>&1 || { msg_error "Befehl '$1' fehlt."; exit 1; }; }
+# ---------- Argumente --------------------------------------------------------
+# Grube: bash -c "$(wget -qLO - URL)" belegt $0 mit dem ersten Arg → Fallback
+if [[ "${0}" == -* ]]; then set -- "${0}" "$@"; fi
 
-next_free_ctid() {
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --update)     MODE="update"; shift ;;
+    --uninstall)  MODE="uninstall"; shift ;;
+    --status)     MODE="status"; shift ;;
+    --id)         CTID="$2"; shift 2 ;;
+    --ram)        CT_RAM="$2"; shift 2 ;;
+    --disk)       CT_DISK="$2"; shift 2 ;;
+    --cores)      CT_CORES="$2"; shift 2 ;;
+    --hostname)   CT_HOSTNAME="$2"; shift 2 ;;
+    --port)       APP_PORT="$2"; shift 2 ;;
+    --name)       MENSA_NAME="$2"; shift 2 ;;
+    --city)       MENSA_CITY="$2"; shift 2 ;;
+    --bridge)     CT_BRIDGE="$2"; shift 2 ;;
+    --storage)    CT_STORAGE="$2"; shift 2 ;;
+    --admin-pass) ADMIN_PASS="$2"; RESET_PASS=1; shift 2 ;;   # explizit ⇒ setzen
+    --reset-pass) RESET_PASS=1; shift ;;   # Admin-Passwort neu setzen
+    --yes|-y)     ASSUME_YES=1; shift ;;
+    --)           shift ;;   # Standard-Trenner: "bash -c ... -- --update" belegt $0 mit "--"
+    -h|--help)    sed -n '2,38p' "$0"; exit 0 ;;
+    *)            die "Unbekannte Option: $1 (siehe --help)" ;;
+  esac
+done
+
+# ---------- Root-Prüfung -----------------------------------------------------
+if [[ $EUID -ne 0 ]]; then
+  die "Dieses Script muss als root auf dem Proxmox-Host laufen (sudo -i)."
+fi
+command -v pct >/dev/null 2>&1 || die "pct nicht gefunden – läuft das hier auf einem Proxmox-Host?"
+command -v wget >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq wget ca-certificates; }
+
+# Passwort: leer ⇒ generieren. Wird am Ende IMMER angezeigt (User-Erwartung).
+if [ -z "${ADMIN_PASS:-}" ]; then
+  ADMIN_PASS="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 16)"
+fi
+PASS_SOURCE="neu gesetzt"
+
+SETUP_LOG="/tmp/${APP_NAME}-setup.log"
+
+# ---------- CT-Helfer --------------------------------------------------------
+find_free_id() {
   local id
-  for id in $(seq 100 999); do
-    if ! pct status "$id" >/dev/null 2>&1; then
-      echo "$id"; return 0
-    fi
-  done
-  msg_error "Keine freie CT-ID im Bereich 100-999 gefunden."; exit 1
+  id="$(pvesh get /cluster/nextid 2>/dev/null | tr -d '[:space:]')"
+  if [[ "$id" =~ ^[0-9]+$ ]]; then echo "$id"; return 0; fi
+  # Fallback: höchste ID + 1
+  local max=100
+  while read -r v _; do [[ "$v" =~ ^[0-9]+$ ]] && (( v > max )) && max=$v; done < <(pct list)
+  echo $((max + 1))
 }
 
-existing_ctid_by_hostname() {
-  local host="$1" id
+# Grube 13/27: Name ist IMMER das letzte Feld; Fallback über pct config
+find_ct_id_by_hostname() {
+  local name="$1" id
+  if [[ -n "${CTID:-}" ]]; then echo "$CTID"; return 0; fi
   while read -r id _; do
-    [[ -z "$id" ]] && continue
-    if pct config "$id" 2>/dev/null | grep -q "^hostname: ${host}$"; then
-      echo "$id"; return 0
-    fi
-  done < <(pct list 2>/dev/null | tail -n +2 | awk '{print $1}')
+    [[ "$id" =~ ^[0-9]+$ ]] || continue
+    if pct config "$id" 2>/dev/null | grep -q "^hostname: ${name}$"; then echo "$id"; return 0; fi
+  done < <(pct list)
   return 1
 }
 
-# base64-uebertragung in den Container (kein stdin, keine Quoting-Probleme)
-ct_push()  { local b64; b64=$(printf '%s' "$1" | base64 -w0); pct exec "$CTID" -- bash -c "echo '$b64' | base64 -d > '$2'"; }
-ct_runb64(){ local b64; b64=$(printf '%s' "$1" | base64 -w0); pct exec "$CTID" -- bash -c "echo '$b64' | base64 -d | bash"; }
+# Host-Arch → Template-Arch (Grube 31a: arm64-vor-amd64-Falle)
+host_arch() {
+  local a; a="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+  case "$a" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    *) echo "$a" ;;
+  esac
+}
 
-# ===========================================================================
-# 1) Voraussetzungen
-# ===========================================================================
-[[ $EUID -eq 0 || "${MOCK_ROOT:-0}" == "1" ]] || { msg_error "Bitte als root ausfuehren (sudo -i)."; exit 1; }
-for c in pct pveam; do need_cmd "$c"; done
-
-msg_info "Starte Installation von '$APP_NAME' (Port $MENSA_PORT)"
-
-# ===========================================================================
-# 2) CT-ID bestimmen / Idempotenz
-# ===========================================================================
-EXISTING="$(existing_ctid_by_hostname "$APP_NAME" || true)"
-if [[ -n "$EXISTING" ]]; then
-  if [[ "$FORCE" != "1" ]]; then
-    msg_warn "Container '$APP_NAME' existiert bereits (CT $EXISTING). Nichts zu tun."
-    msg_info "Erzwingen mit: FORCE=1 CTID=$EXISTING <einzeiler>"
-    CTID="$EXISTING"
-    IP="$(pct exec "$CTID" -- hostname -I 2>/dev/null | awk '{print $1}')"
-    msg_ok "Web-UI: http://${IP}:${MENSA_PORT}"
-    exit 0
+# Arch-bewusste Template-Wahl + Download (Grube 31a/31)
+prepare_template() {
+  local arch; arch="$(host_arch)"
+  info "Host-Architektur: $arch"
+  # Vorhandene Templates im lokalen Speicher
+  local avail; avail="$(pveam list local 2>/dev/null | awk '{print $1}' | sed 's|.*/||' || true)"
+  CT_TEMPLATE="$(echo "$avail" | grep -oE "debian-1[23]-standard[^\ ]*_${arch}\.tar\.(zst|gz)" | sort -rV | head -1 || true)"
+  if [ -z "$CT_TEMPLATE" ]; then
+    info "Kein passendes Debian-Template lokal – lade debian-12-standard (${arch}) ..."
+    pveam update >/dev/null 2>&1 || true
+    local avail_list; avail_list="$(pveam available 2>/dev/null | awk '{print $2}' | sed 's|.*/||' || true)"
+    CT_TEMPLATE="$(echo "$avail_list" | grep -oE "debian-1[23]-standard[^\ ]*_${arch}\.tar\.(zst|gz)" | sort -rV | head -1 || true)"
+    [ -n "$CT_TEMPLATE" ] || die "Kein Debian-Template (${arch}) in pveam available gefunden."
+    pveam download local "$CT_TEMPLATE" >/dev/null 2>&1 || die "Template-Download fehlgeschlagen: $CT_TEMPLATE"
   fi
-  msg_warn "FORCE=1 -> zerstoere bestehenden Container $EXISTING."
-  pct destroy "$EXISTING" --purge
-fi
+  # Auf Template-Existenz prüfen (pct create akzeptiert fehlende Templates still – Grube 5)
+  local avail2; avail2="$(pveam list local 2>/dev/null | awk '{print $1}' | sed 's|.*/||' || true)"
+  echo "$avail2" | grep -qF "$CT_TEMPLATE" || die "Template $CT_TEMPLATE nicht im lokalen Speicher."
+  ok "Template: $CT_TEMPLATE"
+}
 
-if [[ -z "$CTID" ]]; then
-  CTID="$(next_free_ctid)"
-  msg_info "Verwende naechste freie CT-ID: $CTID"
-fi
-pct status "$CTID" >/dev/null 2>&1 && { msg_error "CT $CTID ist bereits belegt."; exit 1; }
+wait_ct_network() {
+  local id="$1" tries=60 ip
+  for ((i=1; i<=tries; i++)); do
+    ip="$(pct exec "$id" -- hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$ip" != 127.* ]]; then
+      echo "$ip"; return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
 
-# ===========================================================================
-# 3) Template sicherstellen + Container erstellen
-# ===========================================================================
-if ! pveam list local 2>/dev/null | grep -q "$TEMPLATE"; then
-  msg_info "Lade LXC-Template '$TEMPLATE' herunter ..."
-  pveam download local "$TEMPLATE"
-fi
+# Grube 11/11a: DNS separat prüfen, 3 konsekutive Erfolge
+verify_ct_dns() {
+  local id="$1" host="${2:-deb.debian.org}" ok_count=0 i
+  for i in 1 2 3 4 5 6; do
+    if pct exec "$id" -- getent hosts "$host" >/dev/null 2>&1; then
+      ok_count=$((ok_count + 1))
+      [ "$ok_count" -ge 3 ] && return 0
+    else
+      ok_count=0
+    fi
+    sleep 2
+  done
+  warn "DNS im CT flaky – schreibe Fallback-Nameserver."
+  local ns; ns="$(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf)"
+  pct exec "$id" -- bash -c "printf 'nameserver %s\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n' '${ns:-192.168.178.1}' > /etc/resolv.conf" || true
+  pct exec "$id" -- getent hosts "$host" >/dev/null 2>&1 || die "DNS im CT bleibt defekt (siehe Diagnose)."
+  ok "DNS-Fallback aktiv."
+}
 
-msg_info "Erstelle LXC-Container $CTID ($CT_CORES vCPU / $CT_MEMORY MB / ${CT_DISK} GB) ..."
-pct create "$CTID" "local:vztmpl/${TEMPLATE}" \
-  --hostname "$APP_NAME" \
-  --cores "$CT_CORES" \
-  --memory "$CT_MEMORY" \
-  --disk "local-lvm:${CT_DISK}" \
-  --net0 "name=eth0,bridge=vmbr0,ip=dhcp" \
-  --nameserver "1.1.1.1 9.9.9.9" \
-  --features "nesting=1" \
-  --onboot 1 \
-  --unprivileged 1 \
-  --ostype l26 \
-  --description "Firmenmensa Wochen-Speiseplan (React/Vite + Flask)"
+verify_ct_started() {
+  local id="$1" i
+  for i in $(seq 1 15); do
+    [ "$(pct status "$id" 2>/dev/null | awk '{print $2}')" = "running" ] && return 0
+    sleep 2
+  done
+  err "CT $id ist nach 30 s nicht 'running' (Status: $(pct status "$id" 2>/dev/null))."
+  err "Häufige Ursache: Template-Arch ≠ Host-Arch. Erzwinge Neu-Install:"
+  echo "    pct destroy $id --purge && bash -c \"\$(wget -qLO - $ONE_LINER)\"" >&2
+  die "verify_ct_started fehlgeschlagen."
+}
 
-msg_info "Starte Container ..."
-pct start "$CTID"
-# Auf Netzwerk warten
-for _ in $(seq 1 30); do
-  pct exec "$CTID" -- test -e /etc/resolv.conf && break || sleep 1
-done
+ensure_ct_running() {
+  local id="$1"
+  if [ "$(pct status "$id" 2>/dev/null | awk '{print $2}')" != "running" ]; then
+    info "CT $id ist gestoppt – starte ihn."
+    pct start "$id" || die "pct start $id fehlgeschlagen."
+    wait_ct_network "$id" >/dev/null || die "CT $id bekam nach Start keine IP."
+  fi
+}
 
-# ===========================================================================
-# 4) Konfiguration + App im Container installieren
-# ===========================================================================
-SECRET="$(tr -dc 'a-f0-9' </dev/urandom | head -c 32 || true)"
-ENV_FILE="MENSA_PORT=\"${MENSA_PORT}\"
-MENSA_NAME=\"${MENSA_NAME}\"
-MENSA_CITY=\"${MENSA_CITY}\"
-MENSA_ADMIN_PASSWORD=\"${MENSA_ADMIN_PASSWORD}\"
-MENSA_SECRET=\"${SECRET}\"
-"
-msg_info "Schreibe Konfiguration nach /etc/mensa-speiseplan.env ..."
-ct_push "$ENV_FILE" "/etc/mensa-speiseplan.env"
-pct exec "$CTID" -- chmod 600 /etc/mensa-speiseplan.env
+get_ct_ip() { wait_ct_network "$1"; }
 
-msg_info "Installiere Abhaengigkeiten + App (dies dauert einige Minuten) ..."
-ct_runb64 "$(cat <<INNER
-set -euo pipefail
+# ---------- In-Container Setup-Script ----------------------------------------
+render_inner_script() {
+cat <<'INNEREOF'
+#!/bin/bash
+# Firmenmensa In-Container Setup (wird via pct exec env ... bash /root/mensa-inner.sh ausgeführt)
+set -Eeuo pipefail
+log(){ echo "[$(date '+%H:%M:%S')] $*"; }
+err(){ echo "[FEHLER] $*" >&2; }
+warn_inner(){ echo "[WARNUNG] $*" >&2; }
+APT_LOG="/var/log/mensa-apt.log"
+: > "$APT_LOG" 2>/dev/null || true
+# apt mit hartem Zeitlimit + Logdatei (Live-Grube: apt hing stumm im CT).
+apt_install() {
+  local tag="$1"; shift
+  log "apt: installiere ${tag} ..."
+  if ! timeout 900 apt-get install -y -qq --no-install-recommends \
+      -o DPkg::Lock::Timeout=120 \
+      -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 \
+      -o Acquire::Retries=2 \
+      "$@" >>"$APT_LOG" 2>&1; then
+    warn_inner "apt-Install (${tag}) fehlgeschlagen oder Timeout – letzte Logzeilen:"
+    tail -n 6 "$APT_LOG" >&2 || true
+    return 1
+  fi
+  return 0
+}
+trap 'echo "[FEHLER] Exit $? in Zeile $LINENO" >&2' ERR
+
+PORT="${PORT:-8770}"
+APP_DIR="/opt/mensa-speiseplan"
+APP_NAME="${APP_NAME:-mensa-speiseplan}"
+APP_REPO="${APP_REPO:-https://github.com/HatchetMan111/MensaSpeiseplan.git}"
+APP_BRANCH="${APP_BRANCH:-main}"
+MENSA_NAME="${MENSA_NAME:-Firmenmensa}"
+MENSA_CITY="${MENSA_CITY:-}"
+ADMIN_PASS="${ADMIN_PASS:-}"
+RESET_PASS="${RESET_PASS:-0}"
+
+log "=== Basis-Pakete ==="
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y --no-install-recommends python3 python3-venv python3-pip nodejs npm git ca-certificates
-rm -rf /opt/mensa-speiseplan
-git clone --depth 1 --branch ${REPO_BRANCH} ${REPO_URL} /opt/mensa-speiseplan
-cd /opt/mensa-speiseplan
-python3 -m venv .venv
-./.venv/bin/pip install --no-cache-dir --upgrade pip
-./.venv/bin/pip install --no-cache-dir -r requirements.txt gunicorn
-npm ci --no-audit --no-fund
-npm run build
-install -m 644 mensa-speiseplan.service /etc/systemd/system/mensa-speiseplan.service
-systemctl daemon-reload
-systemctl enable mensa-speiseplan.service
-systemctl restart mensa-speiseplan.service
-INNER
-)"
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
+# PATH nur ERGÄZEN (nie überschreiben): /usr/local/bin nicht immer im pct-exec-PATH.
+for _p in /usr/local/sbin /usr/local/bin; do
+  case ":${PATH:-}:" in
+    *":$_p:"*) ;;
+    *) export PATH="${PATH:-}${PATH:+:}$_p" ;;
+  esac
+done
+log "apt: update ..."
+timeout 300 apt-get update -qq \
+  -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 \
+  -o Acquire::Retries=2 >>"$APT_LOG" 2>&1 || warn_inner "apt-get update mit Problemen (weiter)"
+apt_install "basis-pakete" \
+  python3 python3-venv python3-pip python3-wheel \
+  nodejs npm git ca-certificates curl || { err "Basis-Pakete fehlen – Setup nicht möglich."; exit 1; }
 
-# ===========================================================================
-# 5) Verifikation
-# ===========================================================================
-msg_info "Verifiziere Service + Web-UI ..."
-ACTIVE="$(pct exec "$CTID" -- systemctl is-active "$APP_NAME" 2>/dev/null || true)"
-if [[ "$ACTIVE" != "active" ]]; then
-  msg_error "Service ist nicht aktiv (Status: ${ACTIVE:-unbekannt})."
-  pct exec "$CTID" -- journalctl -u "$APP_NAME" -n 60 --no-pager || true
+log "=== Node.js (einmaliger Asset-Build) ==="
+# Vite 5 verlangt Node >= 18; apt-Node auf Debian 12/13 genügt. Das offizielle
+# nodejs.org-Binary setzt x86-64-v2 voraus und crasht auf alten CPUs stumm –
+# daher apt-first, Binary nur als Fallback (analog NexoPOS).
+node_major() {
+  command -v node >/dev/null 2>&1 || { echo 0; return 0; }
+  node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1 | grep -E '^[0-9]+$' || echo 0
+}
+NODE_OK=0
+[ "$(node_major)" -ge 18 ] && NODE_OK=1
+if [ "$NODE_OK" -eq 0 ]; then
+  apt_install "nodejs+npm" nodejs npm || true
+  [ "$(node_major)" -ge 18 ] && NODE_OK=1
+fi
+if [ "$NODE_OK" -eq 0 ]; then
+  log "apt-Node unbrauchbar – lade offizielles Binary v22.23.1 als Fallback ..."
+  ARCH="$(dpkg --print-architecture)"
+  case "$ARCH" in amd64) NARCH=x64;; arm64) NARCH=arm64;; *) NARCH=x64;; esac
+  mkdir -p /opt/node22
+  curl -fsSL --retry 3 --retry-delay 3 \
+    --connect-timeout 20 --max-time 600 \
+    "https://nodejs.org/dist/v22.23.1/node-v22.23.1-linux-${NARCH}.tar.xz" -o /tmp/node.tar.xz
+  tar -xJf /tmp/node.tar.xz -C /opt/node22 --strip-components=1
+  for b in node npm npx; do ln -sf "/opt/node22/bin/$b" "/usr/local/bin/$b"; done
+  [ "$(node_major)" -ge 18 ] && NODE_OK=1
+fi
+if [ "$NODE_OK" -eq 0 ]; then
+  err "Node.js ist nicht lauffähig (apt und Binary-Fallback scheiterten)."
+  err "Diagnose: apt-get install -y nodejs npm ; node -v ; /opt/node22/bin/node -v"
   exit 1
 fi
-msg_ok "systemd-Service '$APP_NAME' ist aktiv."
+log "node: $(node -v)  npm: $(npm -v 2>/dev/null || echo fehlt)"
 
-HTTP="$(pct exec "$CTID" -- curl -fsS -o /dev/null -w '%{http_code}' "http://localhost:${MENSA_PORT}/" 2>/dev/null || true)"
-if [[ "$HTTP" == "200" ]]; then
-  msg_ok "Web-UI antwortet (HTTP $HTTP auf localhost:${MENSA_PORT})."
+log "=== App-Code klonen (${APP_REPO}) ==="
+mkdir -p "$(dirname "$APP_DIR")"
+if [ -d "$APP_DIR/.git" ]; then
+  git -C "$APP_DIR" fetch --depth 1 origin "$APP_BRANCH" >/dev/null 2>&1 || true
+  git -C "$APP_DIR" reset --hard "origin/$APP_BRANCH" >/dev/null 2>&1 || true
 else
-  msg_error "Web-UI antwortet nicht (HTTP ${HTTP:-keine}) - bitte Logs pruefen."
-  pct exec "$CTID" -- journalctl -u "$APP_NAME" -n 60 --no-pager || true
+  rm -rf "$APP_DIR"
+  git clone --depth 1 -b "$APP_BRANCH" "$APP_REPO" "$APP_DIR" >/dev/null
+fi
+log "App bei $(git -C "$APP_DIR" rev-parse --short HEAD)"
+
+log "=== Python-venv ==="
+cd "$APP_DIR"
+python3 -m venv .venv
+./.venv/bin/pip install --no-cache-dir --upgrade pip >>"$APT_LOG" 2>&1 || warn_inner "pip-Upgrade übersprungen"
+if ! timeout 900 ./.venv/bin/pip install --no-cache-dir -r requirements.txt gunicorn >>"$APT_LOG" 2>&1; then
+  err "pip install fehlgeschlagen – letzte Logzeilen:"
+  tail -n 15 "$APT_LOG" >&2 || true
   exit 1
 fi
+log "Python-Abhängigkeiten installiert."
 
-IP="$(pct exec "$CTID" -- hostname -I 2>/dev/null | awk '{print $1}')"
-printf '\n%s============================================================%s\n' "$C_BOLD" "$C_RESET"
-printf '  %sFirmenmensa ist installiert.%s\n' "$C_GREEN" "$C_RESET"
-printf '  Web-UI : %shttp://%s:%s%s\n' "$C_BOLD" "${IP:-<CT-IP>}" "$MENSA_PORT" "$C_RESET"
-printf '  CT-ID  : %s\n' "$CTID"
-printf '  Admin  : Passwort "%s" (bitte aendern via /etc/mensa-speiseplan.env)\n' "$MENSA_ADMIN_PASSWORD"
-printf '============================================================\n'
+log "=== Frontend bauen (Vite) ==="
+if ! timeout 1200 npm ci --no-audit --no-fund >>"$APT_LOG" 2>&1; then
+  warn_inner "npm ci im ersten Versuch fehlgeschlagen – wiederhole mit npm install:"
+  timeout 1200 npm install --no-audit --no-fund --fetch-timeout=60000 --fetch-retries=3 >>"$APT_LOG" 2>&1 || {
+    err "npm install fehlgeschlagen – letzte Logzeilen:"; tail -n 15 "$APT_LOG" >&2 || true; exit 1; }
+fi
+log "npm run build ..."
+if ! timeout 900 npm run build >>"$APT_LOG" 2>&1; then
+  err "npm run build fehlgeschlagen – letzte Logzeilen:"; tail -n 20 "$APT_LOG" >&2 || true; exit 1
+fi
+if [ ! -f "$APP_DIR/dist/index.html" ]; then
+  err "dist/index.html fehlt nach dem Build – Flask würde nur einen Hinweis ausliefern."
+  exit 1
+fi
+log "Frontend gebaut (dist/index.html vorhanden)."
+
+log "=== Konfiguration + systemd ==="
+# Secrets/Stammdaten in /etc, damit sie ein Update (git reset) überleben.
+install -d -m 755 /etc
+ENV_FILE="/etc/${APP_NAME}.env"
+SECRET="$(openssl rand -hex 32)"
+# Bestehendes MENSA_SECRET übernehmen (Session-Cookies bleiben bei Updates gültig).
+if [ -f "$ENV_FILE" ]; then
+  _old_secret="$(sed -n 's/^MENSA_SECRET=//p' "$ENV_FILE" | head -1 | tr -d '"')"
+  [ -n "${_old_secret:-}" ] && SECRET="$_old_secret"
+fi
+cat > "$ENV_FILE" <<EOF
+MENSA_PORT="${PORT}"
+MENSA_NAME="${MENSA_NAME}"
+MENSA_CITY="${MENSA_CITY}"
+MENSA_ADMIN_PASSWORD="${ADMIN_PASS}"
+MENSA_SECRET="${SECRET}"
+EOF
+chmod 600 "$ENV_FILE"
+log "Konfiguration geschrieben: $ENV_FILE"
+
+# gunicorn-Bind braucht die Port-Expansion durch systemd (kein ${PORT} im Unit-File).
+cat > /etc/systemd/system/${APP_NAME}.service <<UNITEOF
+[Unit]
+Description=Firmenmensa Wochen-Speiseplan
+Documentation=https://github.com/HatchetMan111/MensaSpeiseplan
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=${ENV_FILE}
+WorkingDirectory=${APP_DIR}
+ExecStart=${APP_DIR}/.venv/bin/gunicorn --bind 0.0.0.0:${PORT} --workers 2 --timeout 60 app:app
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+systemctl daemon-reload
+systemctl enable ${APP_NAME}.service >/dev/null 2>&1 || true
+systemctl restart ${APP_NAME}.service
+
+log "=== Health-Poll ==="
+for i in $(seq 1 45); do
+  code="$(curl -s -o /dev/null -w '%{http_code}' -L "http://127.0.0.1:${PORT}/" || true)"
+  if [ "$code" = "200" ]; then log "HTTP / = ${code}"; break; fi
+  if [ "$i" = "45" ]; then
+    err "App wurde nicht erreichbar (letzter Code: ${code:-000})"
+    echo "--- journalctl ---" >&2
+    journalctl -u ${APP_NAME} -n 30 --no-pager >&2 2>/dev/null || true
+    exit 1
+  fi
+  sleep 2
+done
+log "=== Setup abgeschlossen (Port ${PORT}) ==="
+INNEREOF
+}
+
+run_inner() {
+  # Grube 14: pipefail im Inner, damit pct exit-code nicht von tee verschluckt wird.
+  render_inner_script > /tmp/mensa-inner.sh
+  pct push "$CTID" /tmp/mensa-inner.sh /root/mensa-inner.sh >/dev/null
+  if ! pct exec "$CTID" -- env PORT="$APP_PORT" APP_NAME="$APP_NAME" APP_REPO="$APP_REPO" \
+    APP_BRANCH="$APP_BRANCH" MENSA_NAME="$MENSA_NAME" MENSA_CITY="$MENSA_CITY" \
+    ADMIN_PASS="$ADMIN_PASS" RESET_PASS="$RESET_PASS" \
+    bash -c 'set -o pipefail; bash /root/mensa-inner.sh 2>&1 | tee /var/log/mensa-setup.log'; then
+    SETUP_LOG=/tmp/${APP_NAME}-ct-setup.log
+    pct exec "$CTID" -- cat /var/log/mensa-setup.log > "$SETUP_LOG" 2>/dev/null || true
+    err "--- Letzte 30 Zeilen In-Container-Log ---"
+    tail -n 30 "$SETUP_LOG" >&2 2>/dev/null || true
+    die "In-Container Setup fehlgeschlagen."
+  fi
+  pct exec "$CTID" -- rm -f /root/mensa-inner.sh >/dev/null 2>&1 || true
+}
+
+# Liest das im CT gespeicherte Passwort (Quelle der Wahrheit für die Summary)
+read_back_credentials() {
+  local p src
+  p="$(pct exec "$CTID" -- cat /root/mensa-admin-pass.txt 2>/dev/null | head -1 || true)"
+  src="$(pct exec "$CTID" -- cat /root/mensa-admin-pass.source 2>/dev/null | head -1 || true)"
+  if [ -n "${p:-}" ]; then
+    ADMIN_PASS="$p"
+    [ -n "${src:-}" ] && PASS_SOURCE="$src"
+  fi
+}
+
+# ---------- Modi -------------------------------------------------------------
+do_install() {
+  header "Firmenmensa – Neu-Installation"
+  [ -z "$CTID" ] && CTID="$(find_free_id)"
+  info "CT-ID: $CTID  Hostname: $CT_HOSTNAME  RAM: ${CT_RAM}MB  Disk: ${CT_DISK}GB  Cores: $CT_CORES"
+  if [ "$ASSUME_YES" -eq 0 ]; then
+    read -r -p "So fortfahren? [j/N] " ans; [[ "$ans" =~ ^[jJ]$ ]] || die "Abgebrochen."
+  fi
+
+  prepare_template
+
+  header "Erstelle Container $CTID"
+  # WICHTIG: pct create heißt --rootfs (NICHT --disk) und --ostype debian (nicht l26).
+  pct create "$CTID" "local:vztmpl/${CT_TEMPLATE}" \
+    --hostname "$CT_HOSTNAME" --cores "$CT_CORES" --memory "$CT_RAM" \
+    --rootfs "${CT_STORAGE}:${CT_DISK}" --net0 "name=eth0,bridge=${CT_BRIDGE},ip=dhcp" \
+    --nameserver "1.1.1.1 9.9.9.9" \
+    --unprivileged "$CT_UNPRIVILEGED" --features nesting=1 --onboot "$CT_ONBOOT" \
+    --ostype debian --description "Firmenmensa Wochen-Speiseplan (React/Vite + Flask)" --start 0
+  pct start "$CTID" || die "pct start fehlgeschlagen (siehe pct config $CTID)."
+  # Grube 31a: create/start kann Exit 0 trotz fehlgeschlagenem Spawn liefern → Status-Poll
+  if ! verify_ct_started "$CTID"; then
+    err "pct start meldete Erfolg, aber der Container läuft nicht (häufig: Template-Arch ≠ Host-Arch)."
+    echo "    pct destroy $CTID --purge && bash -c \"\$(wget -qLO - $ONE_LINER)\"" >&2
+    exit 1
+  fi
+  pct set "$CTID" --onboot "$CT_ONBOOT" >/dev/null 2>&1 || true
+  ok "Container läuft."
+
+  local ip; ip="$(wait_ct_network "$CTID")" || die "CT bekam keine IP (DHCP? Bridge $CT_BRIDGE?)."
+  ok "CT-IP: $ip"
+  if ! verify_ct_dns "$CTID"; then die "DNS im CT defekt (siehe Diagnose)."; fi
+
+  header "In-Container Setup (dauert einige Minuten)"
+  run_inner
+  # Passwort im CT persistieren, damit Updates/Anzeige den echten Login zeigen.
+  pct exec "$CTID" -- bash -c "printf '%s\n' '${ADMIN_PASS}' > /root/mensa-admin-pass.txt; chmod 600 /root/mensa-admin-pass.txt; printf '%s\n' '${PASS_SOURCE}' > /root/mensa-admin-pass.source" >/dev/null 2>&1 || true
+  read_back_credentials
+
+  header "Verifikation"
+  local svc http
+  svc="$(pct exec "$CTID" -- systemctl is-active "$APP_NAME" 2>/dev/null || true)"
+  [ "$svc" = "active" ] && ok "systemctl is-active $APP_NAME: active" || die "Service nicht active (Status: ${svc:-unbekannt})."
+  http="$(pct exec "$CTID" -- curl -s -o /dev/null -w '%{http_code}' -L "http://127.0.0.1:${APP_PORT}/" || true)"
+  { [ "$http" = "200" ] || [ "$http" = "302" ]; } && ok "HTTP / = $http" || die "Web-UI antwortet nicht (HTTP ${http:-000})."
+
+  summary "$ip"
+}
+
+do_update() {
+  header "Firmenmensa – Update"
+  local id; id="$(find_ct_id_by_hostname "$CT_HOSTNAME")" || die "Kein laufender CT '$CT_HOSTNAME' gefunden. Nutze --id <N>."
+  CTID="$id"
+  ensure_ct_running "$CTID"
+  local ip; ip="$(get_ct_ip "$CTID")" || die "Keine IP für CT $CTID."
+  verify_ct_dns "$CTID" || true
+  info "Update auf CT $CTID ($ip) ..."
+  # Bestehendes Passwort aus dem CT übernehmen, damit die Anzeige = Login bleibt.
+  read_back_credentials
+  run_inner
+  read_back_credentials
+  local svc; svc="$(pct exec "$CTID" -- systemctl is-active "$APP_NAME" 2>/dev/null || true)"
+  [ "$svc" = "active" ] && ok "Service active" || die "Service nach Update nicht active."
+  summary "$ip"
+}
+
+do_uninstall() {
+  header "Firmenmensa – Deinstallieren"
+  local id; id="$(find_ct_id_by_hostname "$CT_HOSTNAME" || true)"
+  [ -z "$id" ] && [ -n "${CTID:-}" ] && id="$CTID"
+  [ -z "$id" ] && { warn "Kein CT '$CT_HOSTNAME' gefunden – nichts zu tun."; return 0; }
+  warn "Container $id wird ZERSTÖRT (alle Daten gehen verloren)."
+  if [ "$ASSUME_YES" -eq 0 ]; then read -r -p "Wirklich löschen? [j/N] " a; [[ "$a" =~ ^[jJ]$ ]] || die "Abgebrochen."; fi
+  pct stop "$id" >/dev/null 2>&1 || true
+  pct destroy "$id" || die "pct destroy fehlgeschlagen."
+  ok "Container $id entfernt."
+}
+
+do_status() {
+  local id; id="$(find_ct_id_by_hostname "$CT_HOSTNAME" || true)"
+  [ -z "$id" ] && [ -n "${CTID:-}" ] && id="$CTID"
+  [ -z "$id" ] && die "Kein CT gefunden. Nutze --id <N>."
+  local st ip svc http
+  st="$(pct status "$id" 2>/dev/null | awk '{print $2}')"
+  ip="$(get_ct_ip "$id" || true)"
+  echo "CT $id ($CT_HOSTNAME): ${st:-unbekannt}  IP: ${ip:-–}"
+  if [ "$st" = "running" ]; then
+    svc="$(pct exec "$id" -- systemctl is-active "$APP_NAME" 2>/dev/null || true)"
+    http="$(pct exec "$id" -- curl -s -o /dev/null -w '%{http_code}' -L "http://127.0.0.1:${APP_PORT}/" 2>/dev/null || true)"
+    echo "  $APP_NAME=${svc:-?}  http=${http:-?}"
+    [ "${http:-000}" = "200" ] && echo "  URL: http://${ip}:${APP_PORT}"
+  fi
+}
+
+summary() {
+  local ip="$1"
+  echo -e "\n${GREEN}${BOLD}╔══════════════════════════════════════════════════════════╗${NC}"
+  echo -e "${GREEN}${BOLD}║  ${APP_TITLE} ist installiert und läuft!                  ║${NC}"
+  echo -e "${GREEN}${BOLD}╚══════════════════════════════════════════════════════════╝${NC}"
+  echo -e "  🆔 CT-ID     : ${CTID}"
+  echo -e "  🌐 URL       : ${BLUE}http://${ip}:${APP_PORT}${NC}"
+  echo -e "  🍽️  Kantine   : ${MENSA_NAME}${MENSA_CITY:+ · $MENSA_CITY}"
+  echo -e "  🔑 Passwort  : ${ADMIN_PASS}  (${PASS_SOURCE:-gespeichert})"
+  echo -e "     📄 Passwort-Datei im CT: /root/mensa-admin-pass.txt"
+  echo -e "     ↳ aendern: ... -- --update --admin-pass NEUES_PASSWORT"
+  echo -e "  📋 Feed      : ${BLUE}http://${ip}:${APP_PORT}/feed.xml${NC}"
+  echo -e "  📜 Logs      : pct exec ${CTID} -- journalctl -u ${APP_NAME} -n 50 --no-pager"
+  echo -e "  ♻️  Update    : bash -c \"\$(wget -qLO - $ONE_LINER)\" -- --update"
+  echo -e "  🗑️  Deinstall: ... -- --uninstall"
+  echo -e "  🔄 Reboot-Test: pct reboot ${CTID}  (danach ist die App via systemd wieder da)"
+  echo ""
+}
+
+case "$MODE" in
+  install)   do_install ;;
+  update)    do_update ;;
+  uninstall) do_uninstall ;;
+  status)    do_status ;;
+  *)         die "Unbekannter Modus: $MODE" ;;
+esac
