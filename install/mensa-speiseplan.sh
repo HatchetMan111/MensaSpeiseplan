@@ -271,7 +271,11 @@ apt_install() {
       -o Acquire::Retries=2 \
       "$@" >>"$APT_LOG" 2>&1; then
     warn_inner "apt-Install (${tag}) fehlgeschlagen oder Timeout – letzte Logzeilen:"
-    tail -n 6 "$APT_LOG" >&2 || true
+    # Live-Grube: auf Debian 13 drucken man-db/ca-certificates-Trigger NACH dem
+    # echten apt-Fehler → tail allein zeigt nur die Trigger. Gezielt Fehlerzeilen
+    # (E:/Err:/Unable/Depends/Has no installation candidate) + danach 4 Trigger.
+    grep -nE "^(E:|Err:|W: Failed|.*Depends:|.*has no installation candidate|.*Unable to|.*not going to be installed)" "$APT_LOG" | tail -n 12 >&2 || true
+    tail -n 4 "$APT_LOG" >&2 || true
     return 1
   fi
   return 0
@@ -302,9 +306,25 @@ log "apt: update ..."
 timeout 300 apt-get update -qq \
   -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 \
   -o Acquire::Retries=2 >>"$APT_LOG" 2>&1 || warn_inner "apt-get update mit Problemen (weiter)"
+# Essenzielle Pakete (müssen vorhanden sein) + optionale (einzeln, dürfen scheitern).
 apt_install "basis-pakete" \
-  python3 python3-venv python3-pip python3-wheel \
-  nodejs npm git ca-certificates curl || { err "Basis-Pakete fehlen – Setup nicht möglich."; exit 1; }
+  python3 python3-venv python3-pip nodejs npm git ca-certificates curl \
+  || { err "Basis-Pakete fehlen – Setup nicht möglich."; exit 1; }
+# Optionale Pakete einzeln nachziehen – ein fehlendes Paket darf den Lauf nicht
+# abbrechen (Live-Grube Debian 13: ein Paket nicht installierbar → alles tot).
+for _opt in python3-wheel; do
+  apt_install "optional:${_opt}" "$_opt" || warn_inner "optionales Paket ${_opt} übersprungen."
+done
+# Harte Prüfung der Essenziellen (nicht nur apt-Exit-Code).
+for _bin in python3 pip3 node npm git curl; do
+  if ! command -v "$_bin" >/dev/null 2>&1; then
+    # pip3 heißt ggf. nur im venv; python3 -m pip ist die Wahrheit.
+    if [ "$_bin" = "pip3" ] && python3 -m pip --version >/dev/null 2>&1; then continue; fi
+    err "Essenzielles Paket fehlt: ${_bin} (apt-Exit war 0, aber Binary nicht da)."
+    exit 1
+  fi
+done
+log "Basis-Pakete OK."
 
 log "=== Node.js (einmaliger Asset-Build) ==="
 # Vite 5 verlangt Node >= 18; apt-Node auf Debian 12/13 genügt. Das offizielle
