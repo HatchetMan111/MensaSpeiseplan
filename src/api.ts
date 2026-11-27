@@ -81,6 +81,12 @@ export const api = {
       headers: { "X-CSRF-Token": csrf },
       body: JSON.stringify({ from, to }),
     }),
+  saveWeekText: (csrf: string, week: string, text: string) =>
+    req<{ ok: boolean; meals: number; days: number; warnings: string[] }>("/api/week/text", {
+      method: "POST",
+      headers: { "X-CSRF-Token": csrf },
+      body: JSON.stringify({ week, text }),
+    }),
   importFeed: (csrf: string, xml: string, replace: boolean) =>
     req<{ ok: boolean; days: number; meals: number; replace: boolean }>(
       `/api/feed/import?replace=${replace ? 1 : 0}`,

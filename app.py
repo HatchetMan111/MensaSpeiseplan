@@ -4,6 +4,7 @@ Backend: Flask + SQLite. Liefert das gebaute Vite-Frontend (dist/) aus und
 eine kleine JSON-API. Dazu ein OpenMensa-kompatibler XML-Feed (Feed v2).
 """
 import os
+import re
 import secrets
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -327,6 +328,127 @@ def api_delete_meal(meal_id):
     db.execute("DELETE FROM meals WHERE id = ?", (meal_id,))
     db.commit()
     return jsonify(ok=True)
+
+
+# --------------------------------------------------------------------------- #
+# Schnell-Editor: Woche als einfache Textzeilen (UI-Alternative zum XML)
+# --------------------------------------------------------------------------- #
+_WEEKDAYS_DE = {
+    "montag": 0, "mo": 0, "dienstag": 1, "di": 1, "mittwoch": 2, "mi": 2,
+    "donnerstag": 3, "do": 3, "freitag": 4, "fr": 4, "samstag": 5, "sa": 5,
+    "sonntag": 6, "so": 6,
+}
+_PRICE_RE = re.compile(r"^\d+([.,]\d{1,2})?$")
+_DATE_RE = re.compile(r"^(\d{1,2})\.(\d{1,2})\.?(\d{2,4})?$")
+
+
+def _parse_week_text(text: str, week_monday: date):
+    """Zeilen 'Tag | Gericht | Preis | Kategorie | Hinweis' -> Meals + Warnungen.
+
+    Tag: Wochentag (Mo/Montag …, resolve auf die angezeigte Woche) oder Datum
+    (25.11., 25.11.2026, 2026-11-25). Preis mit Punkt oder Komma, '€' erlaubt.
+    Zeilen mit '#' sind Kommentare. Das 2. Feld nach dem Gericht wird als
+    Kategorie gelesen, wenn es keine Zahl ist (klassisch 'Mo | Wurst | Dessert').
+    """
+    meals = []
+    warnings = []
+    for ln, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in re.split(r"[|;]", line)]
+        if all(not p for p in parts):
+            continue
+
+        first = parts[0]
+        d = parse_date(first)
+        if not d:
+            m = _DATE_RE.match(first)
+            if m:
+                dd, mm = int(m.group(1)), int(m.group(2))
+                year = week_monday.year
+                if m.group(3):
+                    yy = int(m.group(3))
+                    year = yy + 2000 if yy < 100 else yy
+                try:
+                    d = date(year, mm, dd)
+                except ValueError:
+                    pass
+        if not d:
+            wd = _WEEKDAYS_DE.get(first.lower().rstrip("."))
+            if wd is not None:
+                d = week_monday + timedelta(days=wd)
+        if not d:
+            warnings.append(f"Zeile {ln}: Datum/Tag '{first}' nicht erkannt – übersprungen.")
+            continue
+
+        rest = parts[1:]
+        name = ""
+        ni = -1
+        for j, p in enumerate(rest):
+            if p:
+                name, ni = p, j
+                break
+        if not name:
+            warnings.append(f"Zeile {ln}: kein Gericht angegeben – übersprungen.")
+            continue
+
+        after = rest[ni + 1:]
+        price = None
+        category = ""
+        note = ""
+        j = 0
+        if after:
+            p0 = after[0].replace("€", "").strip()
+            if p0 == "":
+                j = 1  # explizit leere Preisspalte: Mo | Wurst | | Dessert
+            elif _PRICE_RE.fullmatch(p0.replace(",", ".")):
+                price = float(p0.replace(",", "."))
+                j = 1
+        if len(after) > j:
+            category = after[j]
+        if len(after) > j + 1:
+            note = after[j + 1]
+        if len(after) > j + 2:
+            warnings.append(f"Zeile {ln}: mehr als 5 Spalten – Rest ignoriert.")
+
+        meals.append((d, category, name, note, price, "employee"))
+
+    return meals, warnings
+
+
+@app.post("/api/week/text")
+@login_required
+def api_week_text():
+    """Woche aus Textzeilen speichern (ersetzt die angezeigte Woche komplett)."""
+    check_csrf()
+    data = request.get_json(silent=True) or {}
+    monday = parse_date(data.get("week"))
+    text = data.get("text") or ""
+    if not monday:
+        return jsonify(error="Wochenstart ('week') fehlt oder ist ungültig."), 400
+    if len(text) > 200_000:
+        return jsonify(error="Text zu groß (max. 200 KB)."), 400
+
+    meals, warnings = _parse_week_text(text, monday)
+    if not meals:
+        return jsonify(error="Keine gültigen Zeilen gefunden.", warnings=warnings), 400
+
+    db = get_db()
+    end = monday + timedelta(days=6)
+    db.execute(
+        "DELETE FROM meals WHERE date >= ? AND date <= ?",
+        (monday.isoformat(), end.isoformat()),
+    )
+    for d, category, name, note, price, role in meals:
+        db.execute(
+            "INSERT INTO meals (date, category, name, note, price, role) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (d.isoformat(), category, name, note, price, role),
+        )
+    db.commit()
+    n_days = len({d.isoformat() for d, *_ in meals})
+    return jsonify(ok=True, meals=len(meals), days=n_days, warnings=warnings)
 
 
 # --------------------------------------------------------------------------- #

@@ -3,6 +3,35 @@ import { api, Config, Meal, WeekData } from "./api";
 
 const WEEKDAYS = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"];
 
+const TEXT_FORMAT_HINT = "Tag | Gericht | Preis | Kategorie | Hinweis – Tag: Mo/Di/…, 25.11. oder 25.11.2026. Zeilen mit # sind Kommentare.";
+
+// Woche als einfache Textzeilen darstellen (fuer den Schnell-Editor)
+function weekToText(w: WeekData): string {
+  const lines: string[] = [
+    `# Woche vom ${w.monday.split("-").reverse().join(".")}`,
+    `# ${TEXT_FORMAT_HINT}`,
+  ];
+  w.days.forEach((iso, i) => {
+    const meals = w.meals[iso] || [];
+    if (meals.length === 0) {
+      lines.push(`# ${WEEKDAYS[i]}: keine Einträge`);
+      return;
+    }
+    for (const m of meals) {
+      const cols = [
+        WEEKDAYS[i],
+        m.name,
+        m.price === null || m.price === undefined ? "" : m.price.toFixed(2).replace(".", ","),
+        m.category,
+        m.note,
+      ];
+      while (cols.length > 2 && cols[cols.length - 1] === "") cols.pop(); // leere Endspalten kuerzen
+      lines.push(cols.join(" | "));
+    }
+  });
+  return lines.join("\n");
+}
+
 function addDays(iso: string, delta: number): string {
   const d = new Date(iso + "T00:00:00");
   d.setDate(d.getDate() + delta);
@@ -28,12 +57,16 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<Meal | null>(null);   // Gericht wird bearbeitet
   const [xmlReplace, setXmlReplace] = useState(false);          // XML-Import: Tage ersetzen
+  const [editorText, setEditorText] = useState("");             // Schnell-Editor-Inhalt
   const formRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const textDirty = useRef(false);   // true = Editor-Inhalt manuell geändert, nicht auto-überschreiben
 
   async function loadWeek(monday?: string) {
     try {
-      setWeek(await api.week(monday));
+      const w = await api.week(monday);
+      setWeek(w);
+      if (!textDirty.current) setEditorText(weekToText(w)); // Editor frisch befüllen
       setError("");
     } catch (e) {
       setError(String((e as Error).message));
@@ -177,6 +210,33 @@ export default function App() {
     await loadWeek(week.monday);
   }
 
+  // Schnell-Editor: Woche aus dem Textzeilen-Feld speichern (ersetzt die Woche)
+  async function saveEditorText() {
+    if (!cfg || !week) return;
+    if (!confirm("Die angezeigte Woche mit dem Inhalt des Text-Editors ersetzen?")) return;
+    setBusy(true);
+    try {
+      const r = await api.saveWeekText(cfg.csrf, week.monday, editorText);
+      textDirty.current = false;
+      await loadWeek(week.monday);
+      const w = r.warnings.length ? ` Warnungen: ${r.warnings.join(" ")}` : "";
+      setNotice(`Text-Editor gespeichert: ${r.meals} Gerichte an ${r.days} Tagen.${w}`);
+      setError("");
+    } catch (e) {
+      setError(String((e as Error).message));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function fillEditorFromWeek() {
+    if (!week) return;
+    textDirty.current = false;
+    setEditorText(weekToText(week));
+    setNotice("");
+    setError("");
+  }
+
   if (!cfg || !week) {
     return (
       <div className="center">
@@ -300,6 +360,30 @@ export default function App() {
                     onChange={(e) => setXmlReplace(e.target.checked)} />
                   importierte Tage vorher leeren (ersetzt bestehende Einträge dieser Tage)
                 </label>
+              </div>
+            </div>
+
+            <div className="card xmlcard">
+              <h2 style={{ marginTop: 0 }}>Schnell-Editor (Woche als Text)</h2>
+              <p className="xml-hint">
+                Ganze Woche direkt hier bearbeiten – ohne XML-Datei. Eine Zeile pro Gericht:
+                {" "}<code>{TEXT_FORMAT_HINT}</code>{" "}
+                Beim Speichern wird die angezeigte Woche komplett ersetzt (Zeile löschen = Gericht weg).
+              </p>
+              <textarea
+                className="editor"
+                rows={14}
+                spellCheck={false}
+                value={editorText}
+                onChange={(e) => { textDirty.current = true; setEditorText(e.target.value); }}
+              />
+              <div className="row-actions">
+                <button className="btn primary" disabled={busy} onClick={saveEditorText}>
+                  Woche speichern
+                </button>
+                <button className="btn" disabled={busy} onClick={fillEditorFromWeek}>
+                  Aus Woche neu füllen
+                </button>
               </div>
             </div>
           </>
